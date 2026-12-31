@@ -129,11 +129,9 @@ order*. Load the one that matches, skip the rest.
 
 ## 5. Tools
 
-Published PyPI 0.3.6.1 has 14 tools. The repo's main branch has 19 —
-`fact_at`, `attest_fact`, and the rule ledger (`record_rule_outcome`,
-`rule_health`, `challenge_rule`) are main-only until the next release, as
-are `recall(compact, subject_prefix)` and
-`remember_fact(verification)`. Check `version_info` / the exposed tool
+Published PyPI 0.4.0 has 19 tools, including `fact_at`, `attest_fact`,
+the rule ledger (`record_rule_outcome`, `rule_health`, `challenge_rule`),
+`recall(compact, subject_prefix)` and `remember_fact(verification)`. Check `version_info` / the exposed tool
 list before assuming them; the tools actually exposed are the boundary.
 
 Write:
