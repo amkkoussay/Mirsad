@@ -4,9 +4,9 @@ Question: over an already-good repo workflow (AGENTS.md rules, a decision
 log in the repo, Git, tests), does adding MIRSAD catch errors the repo
 workflow misses, and is that worth its overhead?
 
-The harness itself is not published; this document is the protocol and
-the raw counts so the numbers in the README can be checked for what they
-are. Treat the results as an anecdote from our use, not a reproducible
+The harness is published in `experiments/ab-test/` (since 2026-12-31);
+this document is the protocol and the raw counts so the numbers in the
+README can be checked for what they are. Treat the results as an anecdote from our use, not a reproducible
 benchmark.
 
 ## Design
