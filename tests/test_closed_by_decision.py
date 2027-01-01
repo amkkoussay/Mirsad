@@ -157,6 +157,25 @@ did5 = m.record_decision("Dedupe", "agent-a",
                          scope="write")
 check("duplicate ids deduped",
       m.get_decision(did5)["closes_facts"] == [r["fact_id"]])
+# Future valid_from: closing must not create a negative window —
+# valid_to clamps at valid_from, expired_at stays the decision time.
+future = 4102444800.0  # 2100-01-01 UTC
+r = m.remember_fact("Proj", "roadmap", "v2 ships", source_agent="agent-a",
+                    valid_from=future)
+did6 = m.record_decision("Cancel v2", "agent-a",
+                         closes_facts=[r["fact_id"]], scope="write")
+tl = [f for f in m.timeline("Proj") if f["id"] == r["fact_id"]][0]
+raw = m.db.execute(
+    "SELECT valid_from, valid_to, expired_at FROM facts WHERE id=?",
+    (r["fact_id"],)).fetchone()
+made = m.db.execute(
+    "SELECT made_at FROM decisions WHERE id=?", (did6,)).fetchone()[0]
+check("future valid_from: valid_to clamped, no negative window",
+      raw["valid_from"] == future
+      and raw["valid_to"] == future
+      and raw["valid_to"] >= raw["valid_from"]
+      and tl["closed_by_decision"] == did6
+      and raw["expired_at"] == made)
 
 # --- purge ------------------------------------------------------------
 m.purge_matching(terms=["Drop Kafka (owner ruling)"])

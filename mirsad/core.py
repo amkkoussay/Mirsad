@@ -1346,8 +1346,8 @@ class Mirsad:
                     f"{status} decision has closed nothing")
             for fid in closes:
                 row = self.db.execute(
-                    "SELECT id, valid_to, pending, source_agent, "
-                    "fts_rowid FROM facts WHERE id=?",
+                    "SELECT id, valid_from, valid_to, pending, "
+                    "source_agent, fts_rowid FROM facts WHERE id=?",
                     (fid,)).fetchone()
                 if row is None:
                     raise ValueError(
@@ -1391,12 +1391,17 @@ class Mirsad:
         for row in close_rows:
             # valid_to = the decision's made_at: the claim was true
             # until the decision closed it, and fact_at history
-            # stays honest. Verification/attestations untouched —
+            # stays honest. Clamp at valid_from so a fact recorded
+            # with a future valid_from never gets a negative
+            # window (same guard as the dedupe migration);
+            # expired_at stays made_at, when the closure was
+            # recorded. Verification/attestations untouched —
             # closing is not a truth verdict.
             self.db.execute(
                 "UPDATE facts SET valid_to=?, expired_at=?, "
                 "closed_by_decision_id=? WHERE id=?",
-                (made_at, made_at, did, row["id"]))
+                (max(made_at, row["valid_from"]), made_at, did,
+                 row["id"]))
             self._unindex(row["fts_rowid"])
         if supersedes:
             srow = self.db.execute(
