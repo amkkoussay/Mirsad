@@ -728,6 +728,12 @@ def record_decision(
     supersedes: Annotated[int | None, Field(description=(
         "Optional id of an earlier decision this one replaces. The old "
         "decision stays on record, linked into the chain."))] = None,
+    closes_facts: Annotated[list[int] | None, Field(description=(
+        "Optional ids of standing facts this decision closes (e.g. an "
+        "early claim the decision settles). Each fact leaves current "
+        "results and keeps a pointer to this decision as why it "
+        "closed. Your own facts close freely; another seat's fact "
+        "needs owner scope."))] = None,
 ) -> dict:
     """Record a decision as one first-class unit, with its full rationale.
 
@@ -737,8 +743,10 @@ def record_decision(
     fact use remember_fact. Each call creates a new decision (not
     idempotent); to replace an earlier decision pass its id as
     `supersedes` instead of editing history. Outcomes learned later are
-    attached with record_outcome. Returns {decision_id: int} — keep the
-    id to attach outcomes or to supersede this decision later.
+    attached with record_outcome. `closes_facts` closes standing facts
+    this decision settles, recording the decision as why they closed.
+    Returns {decision_id: int, closed_fact_ids: [int]} — keep the id to
+    attach outcomes or to supersede this decision later.
     """
     agent = _require_scope("write", agent)
     if _namespaces() is not None and not _decision_ns_ok(entities):
@@ -751,12 +759,27 @@ def record_decision(
         raise PermissionError(
             "superseded decision is outside the seat namespace(s) "
             f"{', '.join(_namespaces() or ())}")
-    did = m.record_decision(title, made_by=agent, description=description,
-                            reasons=reasons, evidence=evidence,
-                            alternatives_rejected=alternatives_rejected,
-                            effects=effects, entities=entities,
-                            supersedes=supersedes)
-    return {"decision_id": did}
+    # #50: a confined seat must not close facts outside its
+    # namespace(s) by id; a missing fact reads as outside too, so
+    # existence outside the namespace is not leaked either way.
+    if _namespaces() is not None:
+        for fid in closes_facts or []:
+            if not _ns_allowed(m.fact_subject(fid)):
+                raise PermissionError(
+                    f"fact {fid} is outside the seat namespace(s) "
+                    f"{', '.join(_namespaces() or ())}")
+    identity = _identity()
+    did = m.record_decision(
+        title, made_by=agent, description=description,
+        reasons=reasons, evidence=evidence,
+        alternatives_rejected=alternatives_rejected,
+        effects=effects, entities=entities,
+        supersedes=supersedes, closes_facts=closes_facts,
+        # Bound seat: core enforces cross-agent closure = owner
+        # scope. Unbound/legacy: honor-system as before (#35).
+        scope=identity.scope if identity and identity.bound else None)
+    closed = list(dict.fromkeys(closes_facts or []))
+    return {"decision_id": did, "closed_fact_ids": closed}
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)

@@ -20,7 +20,7 @@ Instead of every assistant keeping its own private, forgetful memory, MIRSAD giv
 - `fact_at` — what was true at a past moment for one subject+predicate; `at` is ISO 8601 (date = start of day local, naive = local, offset honored), pending challengers never count
 - `timeline` — the full history of a fact, including invalidated values
 - `subject_brief` — everything known about one subject in one call: standing facts, pending challengers, open conflicts, linked decisions, full timeline
-- `record_decision` — record a decision with its reasons, evidence, rejected alternatives and affected entities/files
+- `record_decision` — record a decision with its reasons, evidence, rejected alternatives and affected entities/files; closes_facts=[ids] closes standing facts it settles (closed_by_decision pointer; cross-seat needs owner scope)
 - `record_outcome` — attach an observed outcome to a recorded decision
 - `add_alias` — register an alias for an entity (for example an Arabic and an English name)
 - `why` — explain a decision: reasons, evidence, alternatives rejected, outcomes

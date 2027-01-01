@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS facts (
     source_agent TEXT NOT NULL,
     episode_id INTEGER REFERENCES episodes(id),
     confidence REAL NOT NULL DEFAULT 1.0,
-    verification TEXT NOT NULL DEFAULT 'unmarked'  -- verified|hypothesis|unmarked (writer-claimed, #13)
+    verification TEXT NOT NULL DEFAULT 'unmarked',  -- verified|hypothesis|unmarked (writer-claimed, #13)
+    closed_by_decision_id INTEGER REFERENCES decisions(id)  -- decision that closed this fact (#50)
 );
 CREATE TABLE IF NOT EXISTS attestations (
     id INTEGER PRIMARY KEY,
@@ -166,7 +167,12 @@ def parse_ts(value: str) -> float:
 #       subject/predicate and by subject/timeline, decision items
 #       and entity links, conflicts by status. Purely additive;
 #       no data changes, old code ignores them.
-SCHEMA_VERSION = 8
+#   v9: facts.closed_by_decision_id (#50) — a decision can close a
+#       standing fact and the fact keeps a pointer to WHY it closed,
+#       instead of silently dropping out of current results. Legacy
+#       rows are NULL ("not closed by a decision"); no backfill,
+#       because history does not say which closures were decisions.
+SCHEMA_VERSION = 9
 
 # Writer-claimed verification states (#13). The system records the
 # claim, never adjudicates truth: 'verified' means the writer checked
@@ -260,5 +266,27 @@ def _require_items(field: str, values, max_chars: int) -> list:
             f"{field} has too many items: {len(values)}, "
             f"max {MAX_LIST_ITEMS}")
     return [_require_text(f"{field} item", v, max_chars) for v in values]
+
+
+def _require_id_list(field: str, values) -> list[int]:
+    """A bounded list of record ids (#50 closes_facts): ints only
+    (bool is not an id, however Python feels about it), positive,
+    deduplicated in first-seen order. None means no ids."""
+    if values is None:
+        return []
+    if not isinstance(values, (list, tuple)):
+        raise ValueError(f"{field} must be a list of fact ids")
+    if len(values) > MAX_LIST_ITEMS:
+        raise ValueError(
+            f"{field} has too many items: {len(values)}, "
+            f"max {MAX_LIST_ITEMS}")
+    out: list[int] = []
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError(
+                f"{field} items must be positive integer ids, got {v!r}")
+        if v not in out:
+            out.append(v)
+    return out
 
 
