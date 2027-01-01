@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Fact closed by a decision (#50, prototype): `record_decision` gains `closes_facts=[ids]` — standing facts the decision settles close atomically with it (`valid_to` = the decision's `made_at`, search-unindexed) and keep `closed_by_decision` pointing at the decision, so timeline/recall say why a claim left current results instead of it silently dropping out. Decisions report `closes_facts` in `get_decision`, `why`, graph detail and the JSON export; the graph draws a `closes <predicate>` edge and the Markdown mirror lists the closed fact ids. Only accepted decisions close facts; pending challengers and already-closed facts are rejected (decision-first only — retro-linking is a pending owner decision). Same-agent closure is free; closing another seat's standing fact needs owner scope, so a decision cannot bypass the pending-challenger / owner-ruling protection (legacy/unbound callers keep honor-system behaviour); namespace-scoped seats cannot close facts outside their namespace by id. Verification/attestations are untouched — closing is not a truth verdict — and superseding the closing decision does not reopen the fact. Schema v9 (additive nullable column + index, legacy rows NULL, no backfill); owner purge nullifies the pointer when the closing decision is purged. Tool count unchanged (19); MCP `record_decision` now returns `{decision_id, closed_fact_ids}`.
+
 ## 0.4.0 — 2026-12-31
 
 ### Changed

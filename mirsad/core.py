@@ -55,6 +55,7 @@ from .store import (  # noqa: F401  (re-exported for compatibility)
     _now,
     _optional_text,
     _require_confidence,
+    _require_id_list,
     _require_items,
     _require_text,
     fmt_ts,
@@ -248,7 +249,28 @@ class Mirsad:
         if self._stored_schema_version(conn) < 8:
             self._migrate_v8(conn)
             self._set_schema_version(conn, 8)
+        if self._stored_schema_version(conn) < 9:
+            self._migrate_v9(conn)
+            self._set_schema_version(conn, 9)
         conn.commit()
+
+    def _migrate_v9(self, conn: sqlite3.Connection) -> None:
+        # Fact closed by a decision (#50): nullable pointer from the
+        # fact to the decision that closed it, so recall/timeline can
+        # say WHY a claim left current results. Legacy rows stay
+        # NULL — the migration must not guess which past closures
+        # were decisions. Additive column; old code ignoring it
+        # reads/writes fine (one rollback caveat, same class as v5:
+        # old-code purge deleting a decision that closed facts
+        # would hit this FK). Not FTS-indexed: searching a decision
+        # id must not surface facts as if the id were their content.
+        if "closed_by_decision_id" not in self._columns(conn, "facts"):
+            conn.execute(
+                "ALTER TABLE facts ADD COLUMN closed_by_decision_id "
+                "INTEGER REFERENCES decisions(id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_facts_closed_by "
+            "ON facts(closed_by_decision_id)")
 
     def _migrate_v8(self, conn: sqlite3.Connection) -> None:
         # Scaling indexes (#39). idx_facts_one_current (v7) already
@@ -1216,6 +1238,11 @@ class Mirsad:
             "source_agent": row["source_agent"],
             "confidence": row["confidence"],
             "verification": verification,
+            # #50: which decision closed this fact, if any. Guarded
+            # like verification for rows selected before v9 existed.
+            "closed_by_decision": (
+                row["closed_by_decision_id"]
+                if "closed_by_decision_id" in row.keys() else None),
             "attestations": attestations
             if attestations is not None else self._empty_attestations(),
             "pending": pending,
@@ -1237,17 +1264,26 @@ class Mirsad:
         status: str = "accepted",
         supersedes: int | None = None,
         episode: str | None = None,
+        closes_facts: list[int] | None = None,
+        scope: str | None = None,
     ) -> int:
         """One transaction, like remember_fact: a failure anywhere in
         the unit (decision row, items, entity links, index) rolls the
-        whole decision back instead of leaving a partial unit behind."""
+        whole decision back instead of leaving a partial unit behind.
+
+        closes_facts (#50): ids of standing facts this accepted
+        decision closes; each keeps closed_by_decision_id pointing
+        here. scope is the caller's authenticated scope when bound
+        (cross-agent closure then needs 'owner'); None = legacy/
+        unbound, honor-system as before per-agent tokens."""
         with self._write_tx():
             return self._record_decision_impl(
                 title, made_by, description=description, reasons=reasons,
                 evidence=evidence,
                 alternatives_rejected=alternatives_rejected,
                 effects=effects, entities=entities, status=status,
-                supersedes=supersedes, episode=episode)
+                supersedes=supersedes, episode=episode,
+                closes_facts=closes_facts, scope=scope)
 
     def _record_decision_impl(
         self,
@@ -1262,6 +1298,8 @@ class Mirsad:
         status: str = "accepted",
         supersedes: int | None = None,
         episode: str | None = None,
+        closes_facts: list[int] | None = None,
+        scope: str | None = None,
     ) -> int:
         _require_text("title", title, MAX_TITLE_CHARS)
         _require_text("agent", made_by, MAX_NAME_CHARS)
@@ -1293,14 +1331,78 @@ class Mirsad:
                               MAX_TEXT_CHARS)
                 _optional_text("evidence ref", ev.get("ref"),
                                MAX_REF_CHARS)
+        # Closing facts by decision (#50), decision-first only: the
+        # link is made when the decision is recorded; retro-linking
+        # an already-closed fact is a pending owner decision, not
+        # silently half-supported here. Validate every fact BEFORE
+        # inserting anything, so a bad id records no decision at
+        # all (the write transaction would roll back regardless).
+        closes = _require_id_list("closes_facts", closes_facts)
+        close_rows = []
+        if closes:
+            if status != "accepted":
+                raise ValueError(
+                    "closes_facts needs an accepted decision: a "
+                    f"{status} decision has closed nothing")
+            for fid in closes:
+                row = self.db.execute(
+                    "SELECT id, valid_from, valid_to, pending, "
+                    "source_agent, fts_rowid FROM facts WHERE id=?",
+                    (fid,)).fetchone()
+                if row is None:
+                    raise ValueError(
+                        f"closes_facts: no fact with id {fid}")
+                if row["pending"]:
+                    raise ValueError(
+                        f"closes_facts: fact {fid} is a pending "
+                        "challenger — its fate is the owner's "
+                        "conflict ruling, not a decision")
+                if row["valid_to"] is not None:
+                    raise ValueError(
+                        f"closes_facts: fact {fid} is already "
+                        "closed; only a standing fact can be closed "
+                        "by a decision")
+                # Governance (#50): closing another seat's standing
+                # fact by decision would bypass the pending-
+                # challenger / owner-ruling protection fact currency
+                # has everywhere else. Same-agent closes freely;
+                # cross-agent needs owner scope. scope=None is the
+                # legacy/unbound caller (no per-agent tokens), where
+                # authorship is honor-system exactly as today.
+                if scope is not None and scope != "owner" and \
+                        row["source_agent"].strip().lower() != \
+                        made_by.strip().lower():
+                    raise PermissionError(
+                        f"closes_facts: fact {fid} was written by "
+                        f"{row['source_agent']!r}; closing another "
+                        "seat's standing fact needs owner scope — "
+                        "attest it disputed or challenge it with "
+                        "remember_fact instead")
+                close_rows.append(row)
+        made_at = _now()
         self._bump()
         ep_id = self._add_episode(made_by, episode or f"Decision: {title}") if episode else None
         cur = self.db.execute(
             """INSERT INTO decisions(title, description, status, made_by, made_at,
                episode_id, supersedes_id) VALUES (?,?,?,?,?,?,?)""",
-            (title, description, status, made_by, _now(), ep_id, supersedes),
+            (title, description, status, made_by, made_at, ep_id, supersedes),
         )
         did = cur.lastrowid
+        for row in close_rows:
+            # valid_to = the decision's made_at: the claim was true
+            # until the decision closed it, and fact_at history
+            # stays honest. Clamp at valid_from so a fact recorded
+            # with a future valid_from never gets a negative
+            # window (same guard as the dedupe migration);
+            # expired_at stays made_at, when the closure was
+            # recorded. Verification/attestations untouched —
+            # closing is not a truth verdict.
+            self.db.execute(
+                "UPDATE facts SET valid_to=?, expired_at=?, "
+                "closed_by_decision_id=? WHERE id=?",
+                (max(made_at, row["valid_from"]), made_at, did,
+                 row["id"]))
+            self._unindex(row["fts_rowid"])
         if supersedes:
             srow = self.db.execute(
                 "SELECT fts_rowid FROM decisions WHERE id=?",
@@ -1382,6 +1484,11 @@ class Mirsad:
             "made_at": fmt_ts(row["made_at"]),
             "supersedes": row["supersedes_id"],
             "superseded_by": row["superseded_by_id"],
+            # #50 reverse lookup; rides export/why/graph for free.
+            "closes_facts": [r["id"] for r in self.db.execute(
+                "SELECT id FROM facts "
+                "WHERE closed_by_decision_id=? ORDER BY id",
+                (decision_id,))],
             "entities": [e["name"] for e in ents],
             "reasons": [],
             "evidence": [],
@@ -1874,6 +1981,7 @@ class Mirsad:
                 "made_at": fmt_ts(row["made_at"]),
                 "supersedes": row["supersedes_id"],
                 "superseded_by": row["superseded_by_id"],
+                "closes_facts": [],
                 "entities": [],
                 "reasons": [],
                 "evidence": [],
@@ -1905,6 +2013,15 @@ class Mirsad:
                 binds):
             if en["did"] in by_id:
                 by_id[en["did"]]["entities"].append(en["name"])
+        # #50: facts each decision closed, one bulk query.
+        cf_scope = scope.replace("decision_id", "closed_by_decision_id")
+        for cf in self.db.execute(
+                "SELECT id, closed_by_decision_id AS did FROM facts"
+                + (cf_scope if cf_scope else
+                   " WHERE closed_by_decision_id IS NOT NULL")
+                + " ORDER BY id", binds):
+            if cf["did"] in by_id:
+                by_id[cf["did"]]["closes_facts"].append(cf["id"])
         return [by_id[r["id"]] for r in rows]
 
     def graph_snapshot(self, light: bool = False) -> dict:
@@ -1985,6 +2102,20 @@ class Mirsad:
                 edges.append({"source": nid,
                               "target": f"dec:{d['supersedes']}",
                               "label": "supersedes", "kind": "decision"})
+        # #50: decision -> subject of each fact it closed. The closed
+        # fact itself stays off the map (standing-only is correct);
+        # the edge + decision detail carry the story.
+        for r in self.db.execute(
+                """SELECT f.closed_by_decision_id AS did, f.predicate,
+                          e.name AS subject FROM facts f
+                   JOIN entities e ON e.id = f.subject_id
+                   WHERE f.closed_by_decision_id IS NOT NULL
+                   ORDER BY f.id"""):
+            if r["subject"] in ent_node:
+                edges.append({"source": f"dec:{r['did']}",
+                              "target": ent_node[r["subject"]],
+                              "label": f"closes {r['predicate']}",
+                              "kind": "decision"})
 
         ent_by_id = {e["id"]: f"ent:{e['id']}" for e in entities}
         val_node: dict[str, str] = {}
@@ -2130,6 +2261,9 @@ class Mirsad:
                 lines.append(f"- نتيجة: {o['text']} (سجّلها {o['by']})")
             if d["superseded_by"]:
                 lines.append(f"- استُبدل بالقرار رقم {d['superseded_by']}")
+            if d["closes_facts"]:
+                lines.append("- أغلق حقائق: " + ", ".join(
+                    f"#{fid}" for fid in d["closes_facts"]))
         lines.append("\n## الحقائق الحالية")
         rows = self.db.execute(
             """SELECT f.*, e.name AS subject FROM facts f JOIN entities e ON e.id=f.subject_id
@@ -2445,6 +2579,9 @@ class Mirsad:
         # Surviving decisions must not point at deleted ones (FKs are on).
         nullify("decisions", "supersedes_id", bad_decisions)
         nullify("decisions", "superseded_by_id", bad_decisions)
+        # #50: a surviving fact closed by a purged decision loses
+        # the pointer, not its history.
+        nullify("facts", "closed_by_decision_id", bad_decisions)
         delete("decisions", "id", bad_decisions)
         delete("entity_aliases", "entity_id", bad_entities)
         delete("entities", "id", bad_entities)

@@ -29,8 +29,9 @@ def check(name, ok, detail=""):
 
 
 FIELDS = ["id", "title", "description", "status", "made_by", "made_at",
-          "supersedes", "superseded_by", "entities", "reasons", "evidence",
-          "alternatives_rejected", "effects", "outcomes"]
+          "supersedes", "superseded_by", "closes_facts", "entities",
+          "reasons", "evidence", "alternatives_rejected", "effects",
+          "outcomes"]
 
 tmp = tempfile.mkdtemp()
 db = os.path.join(tmp, "t.db")

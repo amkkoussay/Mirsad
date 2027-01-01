@@ -282,7 +282,7 @@ else is there when a workflow actually needs it.
 - `recall` — keyword + structural search over facts and decisions
   (not semantic/embedding search)
 - `current_fact` — the current value of a subject/predicate
-- `record_decision` — a decision with its reasons and rejected alternatives
+- `record_decision` — a decision with its reasons and rejected alternatives; `closes_facts=[ids]` closes standing facts the decision settles, each keeping a `closed_by_decision` pointer so history says why it closed (your own facts freely, another seat's needs owner scope)
 - `why` — the decision chain behind a choice
 - `open_conflicts` — disagreements waiting for the owner's ruling
 - `memory_stats` — counts and participating seats

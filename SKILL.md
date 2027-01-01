@@ -137,7 +137,7 @@ list before assuming them; the tools actually exposed are the boundary.
 Write:
 - `remember_fact` — store a fact (subject, predicate, value, source;
   main: + `verification`)
-- `record_decision` — decision + reasons + rejected alternatives
+- `record_decision` — decision + reasons + rejected alternatives; `closes_facts=[ids]` when the decision settles an earlier standing claim, so the fact closes pointing at the decision instead of silently dropping out
 - `record_outcome` — how a decision turned out
 - `add_alias` — another name for a subject
 - `attest_fact` (main) — checked stance on another agent's fact

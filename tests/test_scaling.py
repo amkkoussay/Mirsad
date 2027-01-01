@@ -32,9 +32,9 @@ d = tempfile.mkdtemp()
 db = os.path.join(d, "t.db")
 m = Mirsad(db)
 
-check("schema version is 8",
-      SCHEMA_VERSION == 8 and m.version_info()["schema_version"] == 8
-      and m._stored_schema_version(m.db) == 8)
+check("schema version is 9",
+      SCHEMA_VERSION == 9 and m.version_info()["schema_version"] == 9
+      and m._stored_schema_version(m.db) == 9)
 
 indexes = {r[0] for r in m.db.execute(
     "SELECT name FROM sqlite_master WHERE type='index'")}
@@ -147,14 +147,14 @@ raw.commit()
 raw.close()
 m2 = Mirsad(db)
 check("v7 store migrates to v8 with indexes",
-      m2._stored_schema_version(m2.db) == 8
+      m2._stored_schema_version(m2.db) == 9
       and m2.db.execute(
           "SELECT 1 FROM sqlite_master WHERE type='index' "
           "AND name='idx_facts_subject_timeline'").fetchone())
 check("migration preserves data",
       m2.current_fact("Subject 7", "status")["object"] == "value beta 7")
 m3 = Mirsad(db)
-check("reopen is a no-op", m3._stored_schema_version(m3.db) == 8)
+check("reopen is a no-op", m3._stored_schema_version(m3.db) == 9)
 
 print()
 if failures:
