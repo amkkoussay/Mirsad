@@ -2,7 +2,6 @@
 challenge_rule, and the v3 -> v6 migration of an existing database."""
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 
@@ -51,12 +50,14 @@ def main():
     def _fk(m):
         try:
             m.record_rule_outcome(R1, "artefact", "a", decision_id=9999)
-        except sqlite3.IntegrityError:
+        except ValueError:
+            # Pentest 2027-01-01: a clean ValueError, not a raw
+            # FOREIGN KEY error (existence oracle at the wrapper).
             return True
         return False
 
 
-    check("dangling decision_id refused by the foreign key", _fk(m))
+    check("dangling decision_id refused cleanly", _fk(m))
     n_before = m.db.execute("SELECT COUNT(*) FROM rule_outcomes").fetchone()[0]
     check("refused writes leave nothing behind", n_before == 1, str(n_before))
 

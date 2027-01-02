@@ -88,6 +88,15 @@ try:
     _STDIO_NAMESPACES = (
         validate_namespaces(os.environ["MIRSAD_AGENT_NAMESPACES"])
         if os.environ.get("MIRSAD_AGENT_NAMESPACES") else None)
+    # Pentest 2027-01-01: namespaces without a seat to confine were
+    # silently ignored (fail-open: the operator believed the seat
+    # confined while it read/wrote everything). Fail loudly, like
+    # every other token-config error.
+    if _STDIO_NAMESPACES and not _STDIO_AGENT:
+        raise ValueError(
+            "MIRSAD_AGENT_NAMESPACES is set but MIRSAD_AGENT is not: "
+            "namespaces confine the MIRSAD_AGENT seat, so set both "
+            "or neither")
 except ValueError as _config_error:
     raise SystemExit(f"MIRSAD token config error: {_config_error}")
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
@@ -229,12 +238,19 @@ def _ns_allowed(subject: str | None) -> bool:
     return any(_ns_match(norm, ns) for ns in namespaces)
 
 
-def _require_ns(subject: str, what: str = "subject") -> None:
+def _require_ns(subject: str, what: str = "subject",
+                reveal: bool = True) -> None:
     if not _ns_allowed(subject):
+        # reveal=False when the subject was derived from stored
+        # data the caller may not see (e.g. a fact_id lookup):
+        # naming it in the error enumerates other projects'
+        # subjects, and a missing id must read identically
+        # (pentest 2027-01-01).
+        named = f"{what} {subject!r} is" if reveal else f"{what} is"
         raise PermissionError(
             f"seat is confined to namespace(s) "
-            f"{', '.join(_namespaces() or ())}; {what} {subject!r} "
-            "is outside them")
+            f"{', '.join(_namespaces() or ())}; {named} "
+            "outside them")
 
 
 def _decision_ns_ok(entities) -> bool:
@@ -532,9 +548,17 @@ def remember_fact(
     """
     agent = _require_scope("write", agent)
     _require_ns(subject)
-    return m.remember_fact(subject, predicate, value, source_agent=agent,
-                           source_ref=source_ref or None,
-                           verification=verification)
+    result = m.remember_fact(
+        subject, predicate, value, source_agent=agent,
+        source_ref=source_ref or None, verification=verification,
+        namespaces=_namespaces())
+    if _namespaces() is not None:
+        # Pentest 2027-01-01: backfilled_links was an oracle — a
+        # scoped seat creating a guessed name learned whether some
+        # outside fact's value equalled it. Confined seats get 0;
+        # the backfill itself is namespace-scoped in core too.
+        result = {**result, "backfilled_links": 0}
+    return result
 
 
 @mcp.tool(annotations=_WRITE_IDEMPOTENT)
@@ -584,7 +608,8 @@ def attest_fact(
     "disputed", note="docs say the limit is 50, not 100").
     """
     agent = _require_scope("write", agent)
-    _require_ns(m.fact_subject(fact_id) or "", "fact subject")
+    _require_ns(m.fact_subject(fact_id) or "", "fact",
+                reveal=False)
     return m.attest_fact(fact_id, agent, status,
                          source_ref=source_ref, note=note)
 
@@ -695,7 +720,17 @@ def subject_brief(
         return {"subject": subject, "type": None, "found": False,
                 "current_facts": [], "pending_candidates": [],
                 "open_conflicts": [], "decisions": [], "timeline": []}
-    return m.subject_brief(subject)
+    brief = m.subject_brief(subject)
+    if _namespaces() is not None:
+        # Pentest 2027-01-01: a decision linked to both an inside
+        # and an outside entity leaked in full through the brief,
+        # while why/recall filtered it. Same rule everywhere: a
+        # confined seat sees a decision only when every linked
+        # entity is inside its namespaces.
+        brief["decisions"] = [
+            d for d in brief.get("decisions", [])
+            if _decision_ns_ok(d.get("entities"))]
+    return brief
 
 
 @mcp.tool(annotations=_WRITE_NEW)
@@ -802,7 +837,7 @@ def add_alias(
     _require_scope("write")  # unattributed in core; scope-gated (#35)
     _require_ns(entity, "entity")
     _require_ns(alias, "alias")
-    m.add_alias(entity, alias)
+    m.add_alias(entity, alias, namespaces=_namespaces())
     return {"ok": True, "entity": entity, "alias": alias}
 
 
@@ -968,7 +1003,11 @@ def list_subjects(
     standing facts each holds. Pair with recall(subject_prefix=...)
     to search inside one namespace only.
     """
-    subjects = m.list_subjects(prefix, limit=limit)
+    # Namespace filter inside core, before the limit (pentest
+    # 2027-01-01): filtering the capped list hid a confined
+    # seat's subjects behind 1,000 earlier ones.
+    subjects = m.list_subjects(prefix, limit=limit,
+                               namespaces=_namespaces())
     if _namespaces() is not None:
         subjects = [x for x in subjects if _ns_allowed(x["subject"])]
     return {"prefix": prefix, "subjects": subjects}
@@ -992,7 +1031,11 @@ def fact_provenance(
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def open_conflicts() -> dict:
+def open_conflicts(
+    limit: Annotated[int, Field(description=(
+        "Maximum conflicts to return, oldest first. "
+        "Clamped to 0-1000; 0 returns none."))] = 100,
+) -> dict:
     """List cross-agent disagreements waiting for the owner's ruling.
 
     A conflict opens when one agent challenges another agent's standing
@@ -1012,10 +1055,15 @@ def open_conflicts() -> dict:
     (standing_attestations / challenger_attestations) so the owner
     rules with who checked what — neither ever auto-wins.
     """
-    conflicts = m.open_conflicts()
+    # Bounded payload (pentest 2027-01-01); a confined seat's
+    # filter runs before its cap so outside conflicts cannot
+    # crowd out its own.
     if _namespaces() is not None:
-        conflicts = [c for c in conflicts
+        conflicts = [c for c in m.open_conflicts(limit=1000)
                      if _ns_allowed(c.get("subject"))]
+        conflicts = conflicts[:max(0, min(limit, 1000))]
+    else:
+        conflicts = m.open_conflicts(limit=limit)
     return {"conflicts": conflicts}
 
 
@@ -1051,6 +1099,15 @@ def record_rule_outcome(
     """
     agent = _require_scope("write", agent)
     _require_ns(rule, "rule")
+    # Pentest 2027-01-01: the linked decision is namespace-checked
+    # like record_outcome's — a confined seat could attach its
+    # outcome to another project's decision, and a missing id
+    # answered differently (existence oracle).
+    if (_namespaces() is not None and decision_id is not None
+            and not _decision_ns_ok(m.decision_entities(decision_id))):
+        raise PermissionError(
+            "decision is outside the seat namespace(s) "
+            f"{', '.join(_namespaces() or ())}")
     return m.record_rule_outcome(rule, verdict, recorded_by=agent, ref=ref, count=count,
                                  area_m2=area_m2, evidence=evidence, decision_id=decision_id)
 
@@ -1122,13 +1179,9 @@ def memory_stats() -> dict:
     """
     if _namespaces() is not None:
         # Global counts/agents would leak other projects' shape;
-        # a scoped seat gets only its own subject count.
-        subjects = [x for x in m.list_subjects("", limit=1000)
-                    if _ns_allowed(x["subject"])]
-        return {"entities": len(subjects),
-                "facts_current": sum(x["facts_current"]
-                                     for x in subjects),
-                "namespaces": list(_namespaces() or ())}
+        # a scoped seat gets only its own subject count, counted
+        # without the list_subjects cap (pentest 2027-01-01).
+        return m.namespace_stats(_namespaces())
     return m.stats()
 
 

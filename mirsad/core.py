@@ -36,9 +36,13 @@ from pathlib import Path
 from .store import (  # noqa: F401  (re-exported for compatibility)
     ATTESTATION_VALUES,
     DECISION_STATUSES,
+    MAX_DECISION_TOTAL_CHARS,
     MAX_LIST_ITEMS,
     MAX_LIST_SUBJECTS_LIMIT,
     MAX_NAME_CHARS,
+    MAX_OPEN_CONFLICTS_LIMIT,
+    MAX_QUERY_CHARS,
+    MAX_QUERY_TOKENS,
     MAX_RECALL_LIMIT,
     MAX_REF_CHARS,
     MAX_TEXT_CHARS,
@@ -615,8 +619,20 @@ class Mirsad:
     def _topic_tokens(cls, topic: str) -> list[str]:
         import re
 
-        parts = re.split(r"[\s؟?.,،:;!«»\"'()]+", cls._norm(topic))
-        return sorted({t for t in parts if len(t) >= 2 and t not in cls._STOPWORDS})
+        # Pentest 2027-01-01: cap the searched text and the number
+        # of matched words — why/recall run queries per token, so
+        # an unbounded topic was a read-seat DoS (and crashed
+        # SQLite's expression tree in recall). First-seen order is
+        # kept so truncation drops the tail, not random words.
+        parts = re.split(r"[\s؟?.,،:;!«»\"'()]+",
+                         cls._norm((topic or "")[:MAX_QUERY_CHARS]))
+        out: list[str] = []
+        for t in parts:
+            if len(t) >= 2 and t not in cls._STOPWORDS and t not in out:
+                out.append(t)
+                if len(out) >= MAX_QUERY_TOKENS:
+                    break
+        return sorted(out)
 
     @staticmethod
     def _fts_phrase(term: str) -> str:
@@ -661,17 +677,39 @@ class Mirsad:
             return None
         return "%" + "".join(out) + "%"
 
-    def add_alias(self, entity_name: str, alias: str) -> int:
+    def add_alias(self, entity_name: str, alias: str,
+                  namespaces=None) -> int:
         _require_text("subject", entity_name, MAX_NAME_CHARS)
         _require_text("alias", alias, MAX_NAME_CHARS)
         with self._write_tx():
+            # Pentest 2027-01-01: an alias already bound to another
+            # entity (or equal to another entity's name) is rejected,
+            # not silently parked — a parked alias inherited the name
+            # when the first entity was purged. Re-adding an entity's
+            # own alias stays idempotent.
+            alias_norm = self._norm(alias)
+            owner = self.db.execute(
+                "SELECT entity_id FROM entity_aliases "
+                "WHERE alias_norm=? ORDER BY entity_id LIMIT 1",
+                (alias_norm,)).fetchone()
+            named = self.db.execute(
+                "SELECT id FROM entities WHERE name_norm=?",
+                (alias_norm,)).fetchone()
+            target_id = self._resolve_entity_id(entity_name)
+            for bound_id in (owner["entity_id"] if owner else None,
+                             named["id"] if named else None):
+                if bound_id is not None and bound_id != target_id:
+                    raise ValueError(
+                        f"alias {alias!r} is already bound to another "
+                        "entity; aliases are unique — pick another "
+                        "name or purge the old binding first")
             self._bump()
             eid = self._entity(entity_name)
             self.db.execute(
                 "INSERT OR IGNORE INTO entity_aliases(entity_id, alias, alias_norm) VALUES (?,?,?)",
-                (eid, alias, self._norm(alias)),
+                (eid, alias, alias_norm),
             )
-            return self._backfill_object_links(eid)
+            return self._backfill_object_links(eid, namespaces)
 
     def resolve_subject(self, name: str) -> str | None:
         """Resolve a name as an agent wrote it (any script, diacritics, case)
@@ -695,7 +733,7 @@ class Mirsad:
         row = self.db.execute(
             """SELECT e.name AS canonical FROM entity_aliases a
                JOIN entities e ON e.id = a.entity_id
-               WHERE a.alias_norm=?""",
+               WHERE a.alias_norm=? ORDER BY a.entity_id LIMIT 1""",
             (target,),
         ).fetchone()
         return row["canonical"] if row else None
@@ -718,17 +756,23 @@ class Mirsad:
         if row:
             return row["id"]
         row = self.db.execute(
-            "SELECT entity_id FROM entity_aliases WHERE alias_norm=?",
+            "SELECT entity_id FROM entity_aliases WHERE alias_norm=? "
+            "ORDER BY entity_id LIMIT 1",
             (target,),
         ).fetchone()
         return row["entity_id"] if row else None
 
-    def _backfill_object_links(self, entity_id: int) -> int:
+    def _backfill_object_links(self, entity_id: int,
+                               namespaces=None) -> int:
         """Auto-link: when an entity appears (created or given a new alias),
         point every still-unlinked current fact whose WHOLE object text is
         exactly that entity's name or one of its aliases at it. Whole-text
         equality only — a name merely mentioned inside a sentence never
-        creates an edge, and a fact never links an entity to itself."""
+        creates an edge, and a fact never links an entity to itself.
+        With `namespaces` (a confined seat), only facts whose subject
+        sits inside them are linked: a scoped write must neither mutate
+        another project's facts nor learn from the count that a guessed
+        name was some outside fact's value (pentest 2027-01-01)."""
         row = self.db.execute(
             "SELECT name FROM entities WHERE id=?", (entity_id,)
         ).fetchone()
@@ -741,11 +785,19 @@ class Mirsad:
             names.add(self._norm(a["alias"]))
         linked = 0
         for f in self.db.execute(
-            """SELECT id, subject_id, object_text FROM facts
-               WHERE object_id IS NULL AND valid_to IS NULL"""
+            """SELECT f.id, f.subject_id, f.object_text,
+                      e.name AS subject_name
+               FROM facts f JOIN entities e ON e.id = f.subject_id
+               WHERE f.object_id IS NULL AND f.valid_to IS NULL"""
         ).fetchall():
             if f["subject_id"] == entity_id:
                 continue
+            if namespaces is not None:
+                snorm = self._norm(f["subject_name"])
+                if not any(snorm == ns or snorm.startswith(ns + ":")
+                           or snorm.startswith(ns + "/")
+                           for ns in namespaces):
+                    continue
             v = self._norm(f["object_text"])
             if v and len(v) <= 80 and v in names:
                 self.db.execute(
@@ -769,6 +821,7 @@ class Mirsad:
         episode: str | None = None,
         confidence: float = 1.0,
         verification: str = "unmarked",
+        namespaces=None,
     ) -> dict:
         """One transaction: any failure rolls the whole write back, so a
         half-written fact (an episode with no fact, an entity with no
@@ -779,7 +832,8 @@ class Mirsad:
                 subject, predicate, object_text, source_agent,
                 subject_type=subject_type, valid_from=valid_from,
                 source_ref=source_ref, episode=episode,
-                confidence=confidence, verification=verification)
+                confidence=confidence, verification=verification,
+                namespaces=namespaces)
 
     def _remember_fact_impl(
         self,
@@ -793,6 +847,7 @@ class Mirsad:
         episode: str | None = None,
         confidence: float = 1.0,
         verification: str = "unmarked",
+        namespaces=None,
     ) -> dict:
         """Store a fact. If the SAME agent rewrites its own standing
         value, the old one is invalidated (valid_to closed, expired_at
@@ -955,7 +1010,8 @@ class Mirsad:
             )
         # A brand-new subject entity joins its natural path: earlier facts
         # that named it as their object now link to it.
-        backfilled = self._backfill_object_links(sid) if subject_created else 0
+        backfilled = (self._backfill_object_links(sid, namespaces)
+                      if subject_created else 0)
         if not pending:
             # Pending candidates are NOT indexed: recall must not surface
             # an unruled challenger as if it were standing knowledge.
@@ -1199,11 +1255,13 @@ class Mirsad:
         erow = self.db.execute(
             "SELECT name, type FROM entities WHERE id=?", (eid,)).fetchone()
         history = self.timeline(canonical)
+        # Pentest 2027-01-01: bound the brief's decision list to the
+        # 100 most recent (timeline is already capped at 1,000).
         dec_ids = [r["id"] for r in self.db.execute(
             """SELECT d.id FROM decisions d
                JOIN decision_entities de ON de.decision_id = d.id
                WHERE de.entity_id=? ORDER BY d.made_at""",
-            (eid,)).fetchall()]
+            (eid,)).fetchall()][-100:]
         decs = self._decisions_by_ids(dec_ids)
         return {
             "subject": erow["name"],
@@ -1331,6 +1389,21 @@ class Mirsad:
                               MAX_TEXT_CHARS)
                 _optional_text("evidence ref", ev.get("ref"),
                                MAX_REF_CHARS)
+        # Pentest 2027-01-01: cap the decision's TOTAL stored text.
+        # Per-field caps alone allowed 1,000 items x 100k chars in
+        # each of four lists — one ~500M-char decision bloating the
+        # DB, FTS index and every why/brief/graph payload.
+        total_chars = (
+            len(title) + len(description or "") + len(episode or "")
+            + sum(len(t) for t in reasons + alternatives_rejected
+                  + effects + entities)
+            + sum(len(ev.get("text") or "") + len(ev.get("ref") or "")
+                  for ev in evidence or []))
+        if total_chars > MAX_DECISION_TOTAL_CHARS:
+            raise ValueError(
+                f"decision is too large: {total_chars} chars of text "
+                f"in total, max {MAX_DECISION_TOTAL_CHARS} — split it "
+                "or trim the items")
         # Closing facts by decision (#50), decision-first only: the
         # link is made when the decision is recorded; retro-linking
         # an already-closed fact is a pending owner decision, not
@@ -1529,7 +1602,7 @@ class Mirsad:
             scores[decision_id] = scores.get(decision_id, 0) + weight
             made[decision_id] = ts
 
-        phrase = self._like_pattern(topic)
+        phrase = self._like_pattern((topic or "")[:MAX_QUERY_CHARS])
         if phrase is not None:
             for r in self.db.execute(
                 """SELECT d.id, d.made_at FROM decisions d
@@ -1581,10 +1654,20 @@ class Mirsad:
 
     # ---------- conflicts ----------
 
-    def open_conflicts(self) -> list[dict]:
-        rows = self.db.execute(
-            "SELECT * FROM conflicts WHERE status='open' ORDER BY created_at"
-        ).fetchall()
+    def open_conflicts(self, limit: int | None = None) -> list[dict]:
+        # Pentest 2027-01-01: optional cap so the MCP surface cannot
+        # be made to return an unbounded payload; internal callers
+        # (brief/graph/recall) keep the full list by default.
+        if limit is None:
+            rows = self.db.execute(
+                "SELECT * FROM conflicts WHERE status='open' "
+                "ORDER BY created_at").fetchall()
+        else:
+            limit = _clamp_limit("open_conflicts", limit,
+                                 MAX_OPEN_CONFLICTS_LIMIT)
+            rows = self.db.execute(
+                "SELECT * FROM conflicts WHERE status='open' "
+                "ORDER BY created_at LIMIT ?", (limit,)).fetchall()
         # Both sides' verification AND attestation summaries, looked
         # up live (not frozen into the detail prose) so the owner
         # rules with them. Information only — neither ever
@@ -1768,7 +1851,8 @@ class Mirsad:
         Arabic diacritics ignored — same conventions as resolve_subject."""
         return cls._norm(name).startswith(prefix_norm)
 
-    def list_subjects(self, prefix: str = "", limit: int = 100) -> list[dict]:
+    def list_subjects(self, prefix: str = "", limit: int = 100,
+                      namespaces=None) -> list[dict]:
         """Browse a namespace: subjects whose name starts with `prefix`
         (normalized: case/diacritics ignored), each with its current-fact
         count, ordered by name. Empty prefix lists every subject. No
@@ -1783,14 +1867,48 @@ class Mirsad:
                FROM entities e LEFT JOIN facts f ON f.subject_id = e.id
                GROUP BY e.id ORDER BY e.name_norm, e.name"""
         ).fetchall()
+        # Pentest 2027-01-01: the namespace filter runs BEFORE the
+        # limit — filtering after it let 1,000 earlier subjects hide
+        # a confined seat's own subjects entirely.
+        def in_ns(name: str) -> bool:
+            if namespaces is None:
+                return True
+            norm = self._norm(name)
+            return any(norm == ns or norm.startswith(ns + ":")
+                       or norm.startswith(ns + "/")
+                       for ns in namespaces)
+
         out = [
             {"subject": r["name"], "type": r["type"],
              "facts_current": r["facts_current"] or 0}
             for r in rows
-            if not prefix_norm or self._prefix_matches(r["name"], prefix_norm)
+            if in_ns(r["name"]) and (not prefix_norm
+                                     or self._prefix_matches(
+                                         r["name"], prefix_norm))
         ]
         return out[:_clamp_limit("list_subjects", limit,
                                   MAX_LIST_SUBJECTS_LIMIT)]
+
+    def namespace_stats(self, namespaces) -> dict:
+        """Entity / standing-fact counts inside `namespaces` only,
+        unbounded (memory_stats for a confined seat must not stop
+        counting at the list_subjects limit)."""
+        rows = self.db.execute(
+            """SELECT e.name,
+                      SUM(CASE WHEN f.valid_to IS NULL AND f.pending=0
+                               THEN 1 ELSE 0 END) AS facts_current
+               FROM entities e LEFT JOIN facts f ON f.subject_id = e.id
+               GROUP BY e.id""").fetchall()
+        entities = 0
+        facts_current = 0
+        for r in rows:
+            norm = self._norm(r["name"])
+            if any(norm == ns or norm.startswith(ns + ":")
+                   or norm.startswith(ns + "/") for ns in namespaces):
+                entities += 1
+                facts_current += r["facts_current"] or 0
+        return {"entities": entities, "facts_current": facts_current,
+                "namespaces": list(namespaces)}
 
     # ---------- recall (hybrid: FTS + graph neighbours) ----------
 
@@ -1836,9 +1954,12 @@ class Mirsad:
         """
         if not isinstance(query, str):
             raise ValueError(f"query must be a string, got {query!r}")
+        # Pentest 2027-01-01: search only the first MAX_QUERY_CHARS
+        # (the response already flags query_truncated past 200).
+        search_query = query[:MAX_QUERY_CHARS]
         limit = _clamp_limit("recall", limit, MAX_RECALL_LIMIT)
         prefix_norm = self._norm(subject_prefix) if subject_prefix else ""
-        toks = self._topic_tokens(query)
+        toks = self._topic_tokens(search_query)
         # No topic tokens (query was only quotes/punctuation/stopwords):
         # fall back to the raw text as one escaped phrase, but only if
         # it carries a searchable character — a lone '"' has nothing
@@ -1851,8 +1972,8 @@ class Mirsad:
                WHERE search_index MATCH ? ORDER BY rank LIMIT ?""",
             (fts_q, limit),
         ).fetchall() if fts_q and limit else []
-        canonical = self.resolve_subject(query)
-        terms = list(dict.fromkeys([query, canonical, *toks]))
+        canonical = self.resolve_subject(search_query)
+        terms = list(dict.fromkeys([search_query, canonical, *toks]))
         pats = [p for t in terms if (p := self._like_pattern(t))]
         facts = []
         if pats:
@@ -1890,7 +2011,7 @@ class Mirsad:
             duplicates.update(("episode", f["episode_fts_rowid"]) for f in facts
                               if f["episode_fts_rowid"] is not None)
             hits = [h for h in hits if (h["kind"], h["rowid"]) not in duplicates]
-        decisions = self.why(query)
+        decisions = self.why(search_query)
         if prefix_norm:
             decisions = [
                 d for d in decisions
@@ -1927,7 +2048,8 @@ class Mirsad:
         subjects = {f["subject"] for f in facts}
         if canonical:
             subjects.add(canonical)
-        needles = {self._norm(t) for t in [query, canonical, *toks] if t}
+        needles = {self._norm(t)
+                   for t in [search_query, canonical, *toks] if t}
         needles = {n for n in needles if len(n) >= 2}
         open_c = []
         for c in self.open_conflicts():
@@ -2240,25 +2362,38 @@ class Mirsad:
             out.append(d)
         return out
 
+    @staticmethod
+    def _md_escape(text) -> str:
+        """Stored text, flattened to one line and HTML-escaped for
+        the Markdown export (pentest 2027-01-01): a decision title
+        carrying newlines/headings/<script> used to forge the
+        record's structure verbatim, and would be stored XSS in
+        any renderer allowing raw HTML. The export is a mirror,
+        not a document the stored text gets to author."""
+        flat = " ".join(str(text or "").splitlines())
+        return (flat.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;"))
+
     def export_markdown(self) -> str:
+        esc = self._md_escape
         lines = ["# MIRSAD — سجلّ الذاكرة المشتركة", ""]
         lines.append("## القرارات")
         for row in self.db.execute("SELECT id FROM decisions ORDER BY made_at").fetchall():
             d = self.get_decision(row["id"])
-            lines.append(f"\n### {d['title']}  [{d['status']}]")
-            lines.append(f"- اتُّخذ بواسطة: {d['made_by']} — {d['made_at']}")
+            lines.append(f"\n### {esc(d['title'])}  [{d['status']}]")
+            lines.append(f"- اتُّخذ بواسطة: {esc(d['made_by'])} — {d['made_at']}")
             if d["description"]:
-                lines.append(f"- الوصف: {d['description']}")
+                lines.append(f"- الوصف: {esc(d['description'])}")
             for r in d["reasons"]:
-                lines.append(f"- سبب: {r}")
+                lines.append(f"- سبب: {esc(r)}")
             for ev in d["evidence"]:
-                lines.append(f"- دليل: {ev['text']}" + (f" ({ev['ref']})" if ev["ref"] else ""))
+                lines.append(f"- دليل: {esc(ev['text'])}" + (f" ({esc(ev['ref'])})" if ev["ref"] else ""))
             for a in d["alternatives_rejected"]:
-                lines.append(f"- بديل مرفوض: {a}")
+                lines.append(f"- بديل مرفوض: {esc(a)}")
             for e in d["effects"]:
-                lines.append(f"- أثّر على: {e}")
+                lines.append(f"- أثّر على: {esc(e)}")
             for o in d["outcomes"]:
-                lines.append(f"- نتيجة: {o['text']} (سجّلها {o['by']})")
+                lines.append(f"- نتيجة: {esc(o['text'])} (سجّلها {esc(o['by'])})")
             if d["superseded_by"]:
                 lines.append(f"- استُبدل بالقرار رقم {d['superseded_by']}")
             if d["closes_facts"]:
@@ -2277,18 +2412,20 @@ class Mirsad:
             att = f["attestations"]
             stances = ([f"{a} ✓" for a in att["verified_by"]]
                        + [f"{a} ✗" for a in att["disputed_by"]])
-            attested = (f" (attested: {', '.join(stances)})"
+            attested = (f" (attested: {', '.join(esc(s) for s in stances)})"
                         if stances else "")
             lines.append(
-                f"- {f['subject']} — {f['predicate']}: {f['object']}{mark}"
+                f"- {esc(f['subject'])} — {esc(f['predicate'])}: "
+                f"{esc(f['object'])}{mark}"
                 f"{attested} "
-                f"(من {f['valid_from']}، سجّلها {f['source_agent']})"
+                f"(من {f['valid_from']}، سجّلها {esc(f['source_agent'])})"
             )
         conf = self.open_conflicts()
         if conf:
             lines.append("\n## تعارضات مفتوحة تحتاج قرارك")
             for c in conf:
-                lines.append(f"- #{c['id']} {c['subject']}/{c['predicate']}: {c['detail']}")
+                lines.append(f"- #{c['id']} {esc(c['subject'])}/"
+                             f"{esc(c['predicate'])}: {esc(c['detail'])}")
         return "\n".join(lines) + "\n"
 
     # ---------- owner-only purge (never an MCP tool) ----------
@@ -2402,7 +2539,14 @@ class Mirsad:
         dry-run by default. Returns counts only, never deleted text.
         Idempotent: re-running deletes nothing more."""
         needles = [self._norm(t) for t in terms if t and t.strip()]
-        exact = {(self._norm(a), self._norm(b)) for a, b in exact_facts}
+        # Pentest 2027-01-01: exact-fact subjects resolve through
+        # aliases/casing like every other lookup — purge by alias
+        # used to match nothing and report success-shaped zeros.
+        exact = {(self._norm(self.resolve_subject(a) or a),
+                  self._norm(b)) for a, b in exact_facts}
+        exact_subject_ids = {
+            eid for a, _b in exact_facts
+            if (eid := self._resolve_entity_id(a)) is not None}
         if not needles and not exact:
             raise ValueError("purge needs at least one term or exact fact")
 
@@ -2443,6 +2587,31 @@ class Mirsad:
                 self._norm(f["predicate"])) in exact
         }
         bad_facts |= generic.get("facts", set())
+
+        # Pentest 2027-01-01: an exact-fact purge that leaves its
+        # subject entity with no facts, decision links, rule
+        # outcomes or inbound fact links deletes the entity too —
+        # the subject's mere existence in list_subjects is itself
+        # information the owner asked to purge. Entities still
+        # referenced anywhere stay (and stay visible in dry-run
+        # counts as not deleted).
+        if exact_subject_ids:
+            linked_entities = {
+                r["entity_id"] for r in db.execute(
+                    "SELECT entity_id FROM decision_entities")}
+            linked_entities |= {
+                r["rule_id"] for r in db.execute(
+                    "SELECT rule_id FROM rule_outcomes")}
+            linked_entities |= {
+                f["object_id"] for f in facts
+                if f["object_id"] and f["id"] not in bad_facts}
+            remaining_subjects = {
+                f["subject_id"] for f in facts
+                if f["id"] not in bad_facts}
+            for eid in exact_subject_ids:
+                if eid not in remaining_subjects \
+                        and eid not in linked_entities:
+                    bad_entities.add(eid)
 
         # Attestations go when their fact goes, or when the
         # attester / reference / note itself matches a term (a note
@@ -2660,6 +2829,13 @@ class Mirsad:
             raise ValueError(
                 f"area_m2 must be a non-negative number, got {area_m2!r}")
         with self._write_tx():
+            # Pentest 2027-01-01: a missing decision_id used to
+            # surface as a raw FOREIGN KEY error (an existence
+            # oracle beside the namespace check in the wrapper).
+            if decision_id is not None and not self.db.execute(
+                    "SELECT 1 FROM decisions WHERE id=?",
+                    (decision_id,)).fetchone():
+                raise ValueError(f"no decision with id {decision_id}")
             rid = self._resolve_entity_id(rule)
             if rid is None:
                 rid = self._entity(rule, "rule")

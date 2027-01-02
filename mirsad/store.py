@@ -207,6 +207,17 @@ MAX_RECALL_LIMIT = 100
 MAX_LIST_SUBJECTS_LIMIT = 1_000
 MAX_TIMELINE_LIMIT = 1_000
 MAX_WHY_LIMIT = 100
+# Pentest 2027-01-01: one decision's TOTAL stored text (title +
+# description + every item/evidence/entity) is capped, not just each
+# field — 1,000 items x 100k chars was a 500M-char decision.
+MAX_DECISION_TOTAL_CHARS = 256_000
+# Query-side caps (same pentest): why/recall ran one LIKE scan per
+# unique word, so a 20,000-word topic took ~20s and a 2,000-word
+# recall crashed SQLite's expression tree. Search text is truncated
+# to MAX_QUERY_CHARS and at most MAX_QUERY_TOKENS words are matched.
+MAX_QUERY_CHARS = 2_000
+MAX_QUERY_TOKENS = 32
+MAX_OPEN_CONFLICTS_LIMIT = 1_000
 DECISION_STATUSES = ("proposed", "accepted", "rejected")
 
 
